@@ -5,6 +5,11 @@ on:
     # 匹配所有以'v'开头的标签
     tags:
       - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
 
 jobs:
   build-and-release:
@@ -12,10 +17,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v4
         with:
           java-version: '21'
           # 可选，默认是 temurin，也可以选择其他发行版
@@ -24,67 +29,63 @@ jobs:
       - name: Build project with Maven
         run: mvn clean install -DskipTests=true -Pcentral-repo
 
-      - name: Create Release
-        id: create_release
-        uses: actions/create-release@v1
+      - name: Create or Update Release and Upload Assets
+        if: startsWith(github.ref, 'refs/tags/')
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
-        with:
-          # 使用 tag_name 而不是 github.ref
-          tag_name: ${{ github.ref_name }}
-          release_name: novel-plus ${{ github.ref_name }}
-          draft: false
-          prerelease: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "novel-common/target/build/sql.zip"
+            "novel-crawl/target/build/novel-crawl.zip"
+            "novel-front/target/build/novel-front.zip"
+            "novel-admin/target/build/novel-admin.zip"
+          )
+          if gh release view -- "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload --clobber -- "$TAG_NAME" "${assets[@]}"
+          else
+            gh release create --title "novel-plus $TAG_NAME" --generate-notes -- "$TAG_NAME" "${assets[@]}"
+          fi
 
-
-      # 使用 action 来替代直接 curl 进行上传
-      - name: Upload sql.zip
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: ${{ github.workspace }}/novel-common/target/build/sql.zip
-          asset_name: sql.zip
-          asset_content_type: application/zip
-
-      - name: Upload novel-crawl.zip
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: ${{ github.workspace }}/novel-crawl/target/build/novel-crawl.zip
-          asset_name: novel-crawl.zip
-          asset_content_type: application/zip
-
-      - name: Upload novel-front.zip
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: ${{ github.workspace }}/novel-front/target/build/novel-front.zip
-          asset_name: novel-front.zip
-          asset_content_type: application/zip
-
-      - name: Upload novel-admin.zip
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: ${{ github.workspace }}/novel-admin/target/build/novel-admin.zip
-          asset_name: novel-admin.zip
-          asset_content_type: application/zip
-
-
-      # 登录 Docker Hub
-      - name: Login to Docker Hub
+      # 登录 GitHub Container Registry (GHCR)
+      - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 计算小写 GHCR 镜像前缀与标签（仅 tag 触发时更新 latest）
+      - name: Prepare GHCR Image Metadata
+        id: meta
+        env:
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          prefix="ghcr.io/$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$REF" == refs/tags/* ]]; then
+            primary_tag="$(printf '%s' "$REF_NAME" | sed 's/[^a-zA-Z0-9._-]/-/g' | cut -c1-128 | sed 's/^[.-]*//; s/[.-]*$//')"
+            if [[ -z "$primary_tag" ]]; then
+              echo "Invalid empty tag derived from ref_name" >&2
+              exit 1
+            fi
+            secondary_tag="latest"
+          else
+            short_sha="${SHA:0:7}"
+            primary_tag="sha-${short_sha}"
+            secondary_tag="$(printf '%s' "$REF_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g; s/--*/-/g' | cut -c1-128 | sed 's/^[.-]*//; s/[.-]*$//')"
+            if [[ -z "$secondary_tag" ]]; then
+              secondary_tag="branch"
+            fi
+          fi
+          printf 'prefix=%s\n' "$prefix" >> "$GITHUB_OUTPUT"
+          printf 'primary_tag=%s\n' "$primary_tag" >> "$GITHUB_OUTPUT"
+          printf 'secondary_tag=%s\n' "$secondary_tag" >> "$GITHUB_OUTPUT"
 
       # 构建并推送 novel-front 镜像
       - name: Build and Push novel-front Docker Image
@@ -93,9 +94,11 @@ jobs:
           context: ./novel-front/target/build
           file: ./novel-front/target/build/Dockerfile
           push: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/novel-front:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/novel-front:${{ github.ref_name }}
+            ${{ steps.meta.outputs.prefix }}/novel-front:${{ steps.meta.outputs.primary_tag }}
+            ${{ steps.meta.outputs.prefix }}/novel-front:${{ steps.meta.outputs.secondary_tag }}
 
       # 构建并推送 novel-admin 镜像
       - name: Build and Push novel-admin Docker Image
@@ -104,9 +107,11 @@ jobs:
           context: ./novel-admin/target/build
           file: ./novel-admin/target/build/Dockerfile
           push: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/novel-admin:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/novel-admin:${{ github.ref_name }}
+            ${{ steps.meta.outputs.prefix }}/novel-admin:${{ steps.meta.outputs.primary_tag }}
+            ${{ steps.meta.outputs.prefix }}/novel-admin:${{ steps.meta.outputs.secondary_tag }}
 
       # 构建并推送 novel-crawl 镜像
       - name: Build and Push novel-crawl Docker Image
@@ -115,9 +120,11 @@ jobs:
           context: ./novel-crawl/target/build
           file: ./novel-crawl/target/build/Dockerfile
           push: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/novel-crawl:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/novel-crawl:${{ github.ref_name }}
+            ${{ steps.meta.outputs.prefix }}/novel-crawl:${{ steps.meta.outputs.primary_tag }}
+            ${{ steps.meta.outputs.prefix }}/novel-crawl:${{ steps.meta.outputs.secondary_tag }}
 
       # 解压 SQL 文件
       - name: Unzip MySQL SQL File
@@ -131,6 +138,8 @@ jobs:
           context: ./doc/sql
           file: ./doc/sql/Dockerfile
           push: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           tags: |
-            201206030/mysql-novel-plus:latest
-            201206030/mysql-novel-plus:${{ github.ref_name }}
+            ${{ steps.meta.outputs.prefix }}/mysql-novel-plus:${{ steps.meta.outputs.primary_tag }}
+            ${{ steps.meta.outputs.prefix }}/mysql-novel-plus:${{ steps.meta.outputs.secondary_tag }}
